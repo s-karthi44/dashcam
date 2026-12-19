@@ -85,3 +85,26 @@ def test_learned_enhancer_missing_checkpoint_fallback_and_strict() -> None:
 def test_invalid_enhancement_mode_raises() -> None:
     with pytest.raises(ValueError):
         get_enhancer("unknown_mode")
+
+
+def test_neurolux_intrinsic_decomposition_and_checkpoint(tmp_path) -> None:
+    import torch
+
+    from src.enhancement import NeuroLuxNet, neurolux_ssl_loss, save_neurolux_checkpoint
+
+    model = NeuroLuxNet(base_channels=16, num_blocks=2, infer_scale=0.5)
+    x = torch.rand(2, 3, 48, 64)
+    decomp = model.decompose(x)
+    assert set(["enhanced", "albedo", "shading", "reconstructed"]).issubset(decomp.keys())
+    assert decomp["enhanced"].shape == x.shape
+    assert decomp["shading"].shape == (2, 1, 48, 64)
+
+    loss, parts = neurolux_ssl_loss(x, decomp)
+    assert float(loss.item()) > 0.0
+    assert "l_rec" in parts and "l_exp" in parts
+
+    ckpt = save_neurolux_checkpoint(model, tmp_path / "neurolux_test.pt")
+    enh = get_enhancer("learned", learned_checkpoint=ckpt, device="cpu", learned_fallback=False)
+    frame = _sample_frame(96, 128)
+    out = enh(frame)
+    assert out.dtype == np.uint8 and out.shape == frame.shape

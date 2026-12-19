@@ -18,6 +18,8 @@ data/interim/
 data/processed/
 data/annotations/
 outputs/
+testrunoutput/
+497_Causal_Video_Segmentation_V12.pdf
 *.mp4
 *.MP4
 *.avi

@@ -34,7 +34,7 @@ def test_load_config_merges_s2_and_overrides() -> None:
     assert cfg["scenario"] == "s2"
     assert cfg["ego_motion"]["enabled"] is True
     assert cfg["video"]["stride"] == 2
-    assert cfg["enhancement"]["mode"] == "classical_fast"
+    assert cfg["enhancement"]["mode"] == "hatre"
 
 
 def test_pipeline_writes_expected_contracts(tmp_path: Path) -> None:
@@ -51,6 +51,7 @@ def test_pipeline_writes_expected_contracts(tmp_path: Path) -> None:
         enhance="classical_fast",
         stride=2,
         save_video=True,
+        save_frames=4,
         detector=_StubDetector(),
         tracker=_StubTracker(),
     )
@@ -59,6 +60,8 @@ def test_pipeline_writes_expected_contracts(tmp_path: Path) -> None:
     assert (out_dir / "detections.csv").exists()
     assert (out_dir / "tracks.csv").exists()
     assert (out_dir / "annotated.mp4").exists()
+    assert (out_dir / "frames" / "frame_0000.jpg").exists()
+    assert (out_dir / "frames" / "frame_0004.jpg").exists()
     assert (out_dir / "summary.json").exists()
 
     det_df = pd.read_csv(out_dir / "detections.csv")

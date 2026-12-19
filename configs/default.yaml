@@ -6,8 +6,8 @@ video:
   save_video: true
 
 enhancement:
-  mode: classical_fast
-  learned_checkpoint: null
+  mode: hatre
+  learned_checkpoint: models/enhancement/neurolux_v2.pt
   learned_fallback: true
 
 detection:

@@ -1,0 +1,464 @@
+\documentclass[sigconf,review]{acmart}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+
+\renewcommand{\algorithmicrequire}{\textbf{Require:}}
+\renewcommand{\algorithmicensure}{\textbf{Ensure:}}
+
+\setcopyright{cc}
+\setcctype{by}
+\acmConference[ICVGIP 2026]{Indian Conference on Computer Vision, Graphics, and Image Processing}{December 21--24, 2026}{Kolkata, India}
+\acmYear{2026}
+\acmDOI{xx.xxxx/xxxxxxx.xxxxxxx}
+\acmISBN{xxx-x-xxxx-xxxx-x/2026/12}
+
+\begin{document}
+
+\title{Low-Light and Low-Resolution Dashcam Video Restoration, Multi-Object Tracking, and Ego-Motion Stabilization Under Challenging Visual Conditions}
+
+\author{Karthikeyan S.}
+\authornote{Corresponding author.}
+\affiliation{%
+  \institution{Dashcam Analytics Project (\texttt{dashcam\_pipeline})}
+  \country{India}
+}
+\email{https://github.com/s-karthi44/dashcam\_pipeline}
+
+\begin{abstract}
+Real-time pedestrian detection and multi-object tracking from vehicular dashcam video streams constitute a foundational capability for roadside surveillance and Advanced Driver Assistance Systems (ADAS). However, severe non-uniform windshield glare, oncoming headlight bloom, nocturnal dynamic range compression, spatial downscaling, and camera ego-motion systematically degrade frame-independent vision models, causing missed pedestrians, boundary instability, and track identity fragmentation. This paper presents an end-to-end, single-pass dashcam cleaning, tracking, and stabilization architecture (\texttt{dashcam\_pipeline}) supporting both parked/static (Scenario S1) and moving-camera (Scenario S2) operation. Two complementary low-light enhancement branches are investigated ahead of YOLOv8n + ByteTrack/BoT-SORT tracking: (i) a training-free, physics-guided Highlight-Aware Temporal Retinex Enhancer with Night Dehaze (\textbf{HATRE-Dehaze}), which sequentially suppresses specular lamp cores via smoothstep feathering, removes windshield veiling glare via morphological erosion, inverts atmospheric scattering via guided Dark Channel Prior (DCP) dehazing, and stabilizes dynamic range via motion-gated LIME Retinex and CIELAB CLAHE with \texttt{cv2.UMat} acceleration; and (ii) \textbf{NeuroLux-v2}, a lightweight 13,957-parameter neuro-inspired ON/OFF center-surround Difference-of-Gaussians (DoG) network trained via zero-reference self-supervised learning to separate intrinsic Shading ($S$) and Albedo ($R$) without paired ground truth. For Scenario S2, foreground-masked Lucas--Kanade optical flow with RANSAC affine fitting stabilizes trajectories after tracking. Across a 77-clip $2560{\times}1440$ dashcam archive, full 1,200-frame ablations, 7 MD5-verified unseen night/dusk clips, and a $2560{\times}1440 \rightarrow 640{\times}360 \rightarrow 320{\times}180$ resolution stress test, HATRE-Dehaze increases unseen pedestrian detections by +13.6\% (147 to 167), lifts EME contrast ($1.820 \rightarrow 2.943$), and preserves +50.0\% to +66.7\% more low-resolution person tracks than unenhanced streams, while NeuroLux-v2 achieves 7.4~ms/frame enhancement latency at $320{\times}180$ and reduces lightness-order distortion through retinal and intrinsic decomposition.
+\end{abstract}
+
+\begin{CCSXML}
+<ccs2012>
+ <concept>
+  <concept_id>10010147.10010178.10010224</concept_id>
+  <concept_desc>Computing methodologies~Computer vision</concept_desc>
+  <concept_significance>500</concept_significance>
+ </concept>
+ <concept>
+  <concept_id>10010147.10010178.10010224.10010245.10010253</concept_id>
+  <concept_desc>Computing methodologies~Tracking</concept_desc>
+  <concept_significance>300</concept_significance>
+ </concept>
+</ccs2012>
+\end{CCSXML}
+
+\ccsdesc[500]{Computing methodologies~Computer vision}
+\ccsdesc[300]{Computing methodologies~Tracking}
+
+\keywords{Dashcam Video Cleaning, Low-Light Enhancement, Self-Supervised Intrinsic Decomposition, Multi-Object Tracking, Ego-Motion Stabilization}
+
+\maketitle
+
+\section{Introduction}
+Autonomous perception and parked-vehicle surveillance depend fundamentally on reliable detection and persistent multi-object tracking across unconstrained road environments. Unlike elevated, fixed-geometry traffic cameras, automotive dashcams operate inside a dynamic vehicular cabin exposed to severe optical degradation (Fig.~\ref{fig:challenges}): blinding specular glare from oncoming headlights and streetlamps, translucent windshield veiling reflections, deep shadow dynamic range compression in unlit corridors, multi-source urban road reflections, low-resolution encoding, and non-stationary camera ego-motion during creeping or driving maneuvers.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_v12_challenges.png}
+\caption{Visual degradation challenges observed across our real $2560{\times}1440$ \texttt{Hayden x1} automotive dashcam video streams: (a) blinding oncoming headlight glare and bloom, (b) translucent windshield veil and atmospheric scatter, (c) deep nocturnal shadow dynamic range compression, and (d) compound multi-source urban reflections obscuring nearby riders and pedestrians.}
+\label{fig:challenges}
+\end{figure*}
+
+Across our archived 77-clip $2560{\times}1440$ dashcam corpus, 75.3\% of recordings occur at night and 14.3\% at dusk, where median frame luminance drops as low as 30.4 out of 255. Under these conditions, conventional bounding-box detectors \cite{jocher2023yolov8} miss poorly lit pedestrians at roadside margins, causing downstream multi-object trackers \cite{zhang2022bytetrack} to sever trajectories into short, fragmented segments. Conversely, naive frame-wise brightness boosting amplifies sensor shot noise in dark asphalt, blows out saturated headlamps, and introduces inter-frame flicker that destabilizes Kalman association. Furthermore, when dashcam footage is downscaled to lower edge resolutions ($640{\times}360$ or $320{\times}180$), unenhanced pedestrian tracking collapses sharply ($-57.9\%$ unique person track IDs on our benchmark clip). Finally, when the host vehicle moves (Scenario S2), camera rotation mixes background optical flow with object displacement unless stabilized before downstream velocity computation.
+
+Prior work addressing adverse-condition dashcam perception has typically pursued either detector-only retraining or isolated single-image restoration filters such as Dark Channel Prior (DCP) dehazing \cite{he2009single}, LIME illumination mapping \cite{guo2017lime}, CIELAB CLAHE equalization \cite{yuan2023clahe}, or zero-reference deep curve networks \cite{guo2020zerodce}. However, directly deploying single-image enhancers inside sequential video trackers exposes trade-offs between local contrast preservation, highlight clipping, temporal flicker, unseen scene generalization, and CPU/edge latency.
+
+To overcome these compounding challenges, this paper presents a unified, single-pass, scenario-separated dashcam cleaning, detection, tracking, and stabilization pipeline (\texttt{dashcam\_pipeline}). We formulate and benchmark two complementary enhancement branches directly ahead of YOLOv8n \cite{jocher2023yolov8} and ByteTrack \cite{zhang2022bytetrack} / BoT-SORT \cite{aharon2022botsort}, together with post-tracking S2 ego-motion stabilization via masked Lucas--Kanade optical flow \cite{lucas1981iterative} and RANSAC affine fitting \cite{fischler1981ransac}.
+
+The main contributions of this work are summarized as follows:
+\begin{enumerate}
+    \item \textbf{Dual Low-Light Video Cleaning Branches:} We design \textbf{HATRE-Dehaze}, a physics-grounded tri-stage restoration module combining smoothstep highlight masking, windshield veil subtraction, guided DCP night dehazing, motion-gated LIME temporal Retinex, gain/transmission-weighted denoising, and \texttt{cv2.UMat} acceleration; alongside \textbf{NeuroLux-v2}, a 13,957-parameter neuro-inspired retinal DoG network trained zero-reference via 7-term self-supervised intrinsic Shading ($S$) $\times$ Albedo ($R$) decomposition.
+    \item \textbf{Scenario-Separated Tracking \& S2 Stabilization:} We integrate single-pass in-memory cleaning directly with YOLOv8n and ByteTrack/BoT-SORT plus diagnostic track-quality telemetry, followed in moving-camera Scenario S2 by foreground-masked Shi--Tomasi / Lucas--Kanade / RANSAC affine compensation to recover world-consistent object speeds.
+    \item \textbf{Rigorous Empirical Evaluation Without Label Fabrication:} We evaluate full 1,200-frame night runs, no-reference quality metrics (LOE, EME, Entropy, Spatial Gradient, Blur, Temporal Flicker), 7 MD5-verified unseen night/dusk generalization clips, NeuroLux-v2 architectural ablations, $2560{\times}1440 \rightarrow 640{\times}360 \rightarrow 320{\times}180$ resolution degradation stress tests, and real S2 stabilization traces.
+\end{enumerate}
+
+\section{Related Work}
+
+\subsection{Adverse-Weather \& Low-Light Scene Restoration}
+Road-scene perception benchmarks such as BDD100K \cite{yu2020bdd100k} highlight severe appearance shifts across nocturnal and adverse driving conditions. Classical physical restoration rooted in Retinex theory \cite{land1977retinex} decomposes observed intensity into scene reflectance and smooth illumination. LIME \cite{guo2017lime} initializes illumination from the max-RGB channel and refines structure-aware smoothness. For haze and particulate backscatter, the Dark Channel Prior (DCP) \cite{he2009single} and Guided Image Filtering \cite{he2013guided} estimate atmospheric airlight vector and edge-preserving transmission without heavy neural weights. In low-light detection workflows, CIELAB Contrast-Limited Adaptive Histogram Equalization (CLAHE) \cite{yuan2023clahe} enhances shadow detail while preserving chromaticity, whereas glare-suppression studies \cite{zhou2023flare} emphasize attenuating overexposed lamp cores prior to downstream visual encoding. Our HATRE-Dehaze branch unifies windshield veil subtraction, night DCP dehazing, highlight protection, and motion-gated temporal EMA inside a single real-time memory loop.
+
+\subsection{Real-Time Road Object Detection \& Tracking}
+Real-time anchor-free detectors such as YOLOv8n \cite{jocher2023yolov8} deliver low-latency bounding-box throughput on road actors (\texttt{person}, \texttt{bicycle}, \texttt{car}, \texttt{motorcycle}, \texttt{bus}, \texttt{truck}). Extending frame-level detections to persistent trajectories requires multi-object tracking benchmarks \cite{milan2016mot16} and robust association under occlusion or momentary confidence drops. ByteTrack \cite{zhang2022bytetrack} recovers occluded objects through a two-stage high- and low-confidence Kalman association cascade, while BoT-SORT \cite{aharon2022botsort} augments motion association with camera-motion compensation and refined IoU matching. Because upstream low-light misses directly sever Kalman tracklets, we evaluate enhancement methods jointly on visual quality and downstream tracker yield, fragmentation events, and track duration.
+
+\subsection{Neuro-Inspired & Self-Supervised Intrinsic Decomposition}
+Biological retinal ganglion cells perform center-surround antagonism well modeled by Difference-of-Gaussians (DoG) filters \cite{rodieck1965quantitative}, amplifying local contrast transitions under dim illumination. Deep learning approaches such as Retinex-Net \cite{wei2018deep} factorize images into reflectance and illumination, while Zero-DCE \cite{guo2020zerodce} eliminates paired bright/dark training supervision by optimizing non-reference spatial consistency, exposure control, color constancy, and illumination smoothness losses. Building upon these principles, NeuroLux-v2 pairs fixed ON/OFF retinal DoG filters with a compact depthwise-separable residual CNN to infer intrinsic Shading ($S$), Albedo ($R$), and adaptive curve ($\Gamma$) using solely unlabeled nocturnal dashcam frames.
+
+\subsection{Ego-Motion Stabilization in Dynamic Dashcam Streams}
+Stationary parked dashcams (Scenario S1) permit direct image-plane kinematics, whereas moving or creeping dashcams (Scenario S2) superimpose vehicle pan, pitch, and forward expansion onto surrounding road agents. Sparse feature tracking using Shi--Tomasi corners and pyramidal Lucas--Kanade optical flow \cite{lucas1981iterative}, filtered against outliers by Random Sample Consensus (RANSAC) \cite{fischler1981ransac}, provides an interpretable 2D affine camera-motion model when foreground dynamic bounding boxes are explicitly masked out. Placing compensation strictly \emph{after} ByteTrack preserves clean image-space IoU matching while stabilizing post-tracking displacements.
+
+\section{Methodology}
+
+\subsection{Problem Formulation \& Pipeline Architecture}
+Let $\mathcal{V} = \{I_1, I_2, \ldots, I_T\}$ denote an input dashcam video stream of $T$ frames at native resolution $W \times H$ ($2560{\times}1440$) and frame rate $f_{\text{fps}}$ ($20.0$~FPS). Under nocturnal driving and parked surveillance, each observed frame $I_t(x) \in [0,1]^{3}$ at pixel $x = (u, v)$ obeys a forward photometric degradation process combining atmospheric scattering, windshield veiling reflection, and sensor noise:
+\begin{equation}
+I_t(x) = t_t(x)\cdot J_t(x) + \big(1 - t_t(x)\big) A_t + V_t(x) + \eta_t(x),
+\label{eq:forward_model}
+\end{equation}
+where $J_t(x)$ is the underlying clean scene radiance, $t_t(x) \in [0,1]$ is the scene transmission map, $A_t \in \mathbb{R}^3$ is ambient airlight, $V_t(x) \ge 0$ represents localized windshield veiling glare and specular reflection, and $\eta_t(x)$ denotes low-light sensor noise.
+
+As illustrated in Fig.~\ref{fig:architecture}, our architecture operates in two tightly coupled stages without intermediate video re-encoding: (i) \textbf{Stage I: Single-Pass Low-Light Video Cleaning} via either physics-grounded HATRE-Dehaze (Branch A) or self-supervised NeuroLux-v2 (Branch B), and (ii) \textbf{Stage II: Detection, Multi-Object Tracking, and Scenario Stabilization} executing YOLOv8n + ByteTrack/BoT-SORT, followed conditionally in Scenario S2 by masked Lucas--Kanade + RANSAC affine trajectory stabilization.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_v12_architecture.png}
+\caption{Architectural overview of the proposed single-pass dashcam cleaning, detection, tracking, and scenario-separated ego-motion stabilization pipeline (\texttt{dashcam\_pipeline}).}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Branch A: Physics-Grounded Tri-Stage HATRE-Dehaze}
+To recover shadow visibility, suppress windshield glare, and prevent inter-frame flicker without requiring neural weights, HATRE-Dehaze (\texttt{src/enhancement/hatre.py}, configured as default in \texttt{configs/default.yaml}) processes normalized frame $I_t \in [0,1]^{H\times W\times 3}$ sequentially across three physical stages accelerated with OpenCV \texttt{cv2.UMat} buffers.
+
+\subsubsection{Stage 1: Specular Highlight Masking & Windshield Veil Removal}
+Let $Y_0(x) = 0.299 I_t^R + 0.587 I_t^G + 0.114 I_t^B$ be the input BT.601 luminance and $I_{\max}(x) = \max_{c \in \{R,G,B\}} I_t^c(x)$. Saturated headlight and streetlamp cores are isolated smoothly via cubic smoothstep $\mathcal{S}_{e_0}^{e_1}(z) = u^2(3 - 2u)$ with $u = \operatorname{clip}_{[0,1]}((z - e_0)/(e_1 - e_0))$:
+\begin{equation}
+h_t = G_{\sigma=4}\!\Big(\mathcal{S}_{0.93}^{1.0}\!\big(G_{\sigma=2}(I_{\max})\big) \cdot \mathcal{S}_{0.75}^{0.92}\!\big(G_{\sigma=3}(Y_0)\big)\Big).
+\label{eq:highlight_mask}
+\end{equation}
+At quarter resolution $(0.25W, 0.25H)$, morphological min-channel erosion $\min_{\Omega}(I_t^c)$ refined by a grayscale guided filter $\mathcal{G}_r(\cdot)$ \cite{he2013guided} ($r{=}10, \epsilon{=}10^{-3}$) and temporal EMA smoothing ($\alpha{=}0.1$) estimates the windshield veil floor $V_t \in [0, 0.55]$. Upsampling $V_t$ to native resolution removes translucent haze strictly outside lamp cores $h_t$:
+\begin{equation}
+\tilde{I}_t(x) = \operatorname{clip}_{[0,1]}\!\left(\frac{I_t(x) - V_t(x)\big(1 - h_t(x)\big)}{1 - V_t(x)\big(1 - h_t(x)\big)}\right).
+\label{eq:veil_removal}
+\end{equation}
+
+\subsubsection{Stage 2: Single-Image Night Dehazing via Guided DCP}
+Following dark-channel haze inversion \cite{he2009single} at quarter resolution, the dark channel over patch $\Omega$ ($9{\times}9$ erosion) is $D_t(x) = \min_{y\in\Omega(x)} \min_{c} \tilde{I}_t^c(y)$. To prevent headlights from biasing airlight estimation toward pure white, ambient airlight $A_t$ is computed as the mean RGB color over the darkest $0.5\%$ non-saturated sky/road candidates ($I_{\max} < 0.70$), clamped to $[0.18, 0.80]^3$, and temporally stabilized ($A_t \leftarrow 0.95 A_{t-1} + 0.05 A_t$). Coarse transmission is regularized via guided filtering ($\mathcal{G}_{r=12}$):
+\begin{equation}
+t_t(x) = \max\!\left(t_0,\; 1 - \omega \cdot \mathcal{G}_{r=12}\!\left(\min_{y\in\Omega(x)} \min_c \frac{\tilde{I}_t^c(y)}{A_t^c}\right)\right),
+\label{eq:transmission}
+\end{equation}
+with scattering weight $\omega{=}0.90$ and floor $t_0{=}0.30$. Modulating strength by highlight mask gives effective transmission $t_{\text{eff}}(x) = 1 - (1 - t_t(x))(1 - h_t(x))$, recovering dehazed radiance:
+\begin{equation}
+J_t^c(x) = \operatorname{clip}_{[0,1]}\!\left(\frac{\tilde{I}_t^c(x) - A_t^c}{t_{\text{eff}}(x)} + A_t^c\right), \quad c \in \{R, G, B\}.
+\label{eq:dehaze_radiance}
+\end{equation}
+
+\subsubsection{Stage 3: Motion-Gated LIME Temporal Retinex, Denoising & CLAHE}
+From $J_t$ at quarter scale, initial LIME illumination $L_{0,t} = \max_c J_{t,\text{small}}^c$ is guided-filtered ($r{=}8, \epsilon{=}10^{-3}$) to yield $L_t^{\text{cur}}$. To prevent ghosting across moving vehicles while suppressing static-background flicker, a motion-gated EMA blends illumination using frame-difference weight $m_t = \mathcal{S}_{0.03}^{0.12}(|Y_{\text{small},t} - Y_{\text{small},t-1}|)$:
+\begin{equation}
+\alpha_t = 1 - \tau(1 - m_t), \quad \hat{L}_t = \alpha_t L_t^{\text{cur}} + (1 - \alpha_t)\hat{L}_{t-1},
+\label{eq:motion_ema}
+\end{equation}
+with $\tau{=}0.85$. Upsampled illumination yields bounded highlight-protected Retinex gain $G_t = \operatorname{clip}_{[1, g_{\max}]}(\hat{L}_t^{-\gamma})$ ($\gamma{=}0.35, g_{\max}{=}2.5$) attenuated near bright zones via $G_t' = 1 + (G_t - 1)(1 - h_{y,t})$. Amplified regions receive gain- and transmission-weighted spatial self-guided luma denoising plus motion-gated temporal luma blending proportional to $\min(1, 0.45(G_t' - 1) + 0.35(t_{\text{eff}}^{-1} - 1))$, before soft shoulder roll-off and mild LAB-space CLAHE ($\text{clipLimit}{=}1.0$, $8{\times}8$ tiles) produce $\hat{I}_t$.
+
+\subsection{Branch B: Self-Supervised NeuroLux-v2 & Downstream Tracking}
+
+\subsubsection{Neuro-Inspired Retinal DoG Front-End & Intrinsic Decomposition}
+Complementing signal-processing restoration, \textbf{NeuroLuxNet} (\texttt{src/enhancement/neurolux.py}, 13,957 trainable parameters) operates at inference scale $0.25$ and applies learned shading/reflectance fields back at native resolution. Inspired by retinal ganglion ON/OFF center-surround antagonism \cite{rodieck1965quantitative}, \texttt{RetinalCenterSurround} computes two fixed Gaussian surrounds ($G_s$: $5{\times}5, \sigma{=}1.0$; $G_l$: $9{\times}9, \sigma{=}2.5$) to construct a 10-channel representation:
+\begin{equation}
+X_{\text{DoG}}(I_t) = \big[I_t,\; Y_0,\; \operatorname{ReLU}(I_t - G_s * I_t),\; \operatorname{ReLU}(G_l * I_t - I_t)\big].
+\label{eq:retinal_dog}
+\end{equation}
+A $3{\times}3$ SiLU stem and four 32-channel depthwise-separable residual blocks predict upsampled \textbf{Shading} $S \in [0.06, 1.0]^{1\times H\times W}$, adaptive curve $\Gamma \in [0.28, 1.0]^{1\times H\times W}$, and denoising residual $\Delta R \in [-0.15, 0.15]^{3\times H\times W}$, yielding \textbf{Albedo / Reflectance} $R$ and enhanced reconstruction $\hat{I}_t$:
+\begin{equation}
+R = \operatorname{clip}_{[0,1]}\!\left(\frac{I_t}{\max(S, 0.06)} + \Delta R\right), \quad \hat{I}_t = \operatorname{clip}_{[0,1]}\!\left(R \odot S^{\Gamma}\right),
+\label{eq:intrinsic_decomp}
+\end{equation}
+while satisfying physical reconstruction $I_{\text{rec}} = \operatorname{clip}_{[0,1]}(R \odot S)$.
+
+\subsubsection{Zero-Reference Self-Supervised Training Objective}
+NeuroLuxNet is trained solely on unlabeled night dashcam frames using AdamW ($\text{lr}=1.5{\times}10^{-3}$, CosineAnnealingLR, 18 epochs) minimizing a 7-term zero-reference self-supervised loss:
+\begin{equation}
+\mathcal{L}_{\text{SSL}} = 1.5\mathcal{L}_{\text{rec}} + 0.4\mathcal{L}_{\text{init}} + 0.8\mathcal{L}_{\text{tv}} + 4.0\mathcal{L}_{\text{exp}} + 6.0\mathcal{L}_{\text{spa}} + 1.5\mathcal{L}_{\text{col}} + 0.3\mathcal{L}_{\text{reg}},
+\label{eq:ssl_loss}
+\end{equation}
+combining intrinsic reconstruction $\|R\odot S - I_t\|_1$, max-RGB shading anchor $\|S - \max_c I_t^c\|_1$, edge-weighted shading smoothness $\sum e^{-10|\nabla Y|}|\nabla S|$, $16{\times}16$ local patch exposure control toward $E{=}0.50$, local gradient spatial consistency \cite{guo2020zerodce}, gray-world color constancy, and residual sparsity $\|\Delta R\|_1$.
+
+\begin{algorithm}[t]
+\caption{Single-Pass Video Cleaning, Tracking, and Scenario Stabilization}
+\label{alg:pipeline}
+\begin{algorithmic}[1]
+\REQUIRE Video stream $\{I_t\}_{t=1}^T$, enhancer mode $m \in \{\text{none}, \text{classical\_fast}, \text{hatre}, \text{learned}\}$, scenario $s \in \{\text{S1}, \text{S2}\}$, stride $k$
+\ENSURE Annotated video, \texttt{detections.csv}, \texttt{tracks.csv}, \texttt{tracks\_compensated.csv}, \texttt{summary.json}
+\STATE Initialize Enhancer($m$), YOLOv8n(\texttt{imgsz=960}, \texttt{conf=0.25}), Tracker($\max(1, \operatorname{round}(f_{\text{fps}}/k))$)
+\FOR{$t = 1$ \textbf{to} $T$ \textbf{step} $k$}
+    \STATE Compute focus score $b_t \leftarrow \operatorname{Var}(\nabla^2 \operatorname{Gray}(I_t))$
+    \STATE // \textit{Stage I: Single-Pass Low-Light Cleaning}
+    \IF{$m = \text{hatre}$}
+        \STATE Compute smoothstep highlight mask $h_t$ via Eq.~(\ref{eq:highlight_mask})
+        \STATE Remove windshield veil $V_t$ and invert DCP radiance $J_t$ via Eqs.~(\ref{eq:veil_removal})--(\ref{eq:dehaze_radiance})
+        \STATE Update motion-gated LIME EMA $\hat{L}_t$ via Eq.~(\ref{eq:motion_ema}); apply Retinex gain, weighted denoise, and LAB CLAHE $\rightarrow \hat{I}_t$
+    \ELSIF{$m = \text{learned}$}
+        \STATE Compute 10-ch retinal tensor $X_{\text{DoG}}(I_t)$ via Eq.~(\ref{eq:retinal_dog})
+        \STATE Predict $(S, \Gamma, \Delta R)$ via NeuroLuxNet; reconstruct $\hat{I}_t = R \odot S^{\Gamma}$ via Eq.~(\ref{eq:intrinsic_decomp})
+    \ELSE
+        \STATE Apply baseline filter (\texttt{none} or \texttt{classical\_fast}) $\rightarrow \hat{I}_t$
+    \ENDIF
+    \STATE // \textit{Stage II: Detection, Tracking & Stabilization}
+    \STATE Predict road actors $\mathcal{D}_t = \{(B_i, c_i, y_i)\} \leftarrow \text{YOLOv8n}(\hat{I}_t)$; log \texttt{detections.csv}
+    \STATE Update Kalman associations $\mathcal{T}_t = \{(id_i, B_i)\} \leftarrow \text{ByteTrack}(\mathcal{D}_t)$; log \texttt{tracks.csv}
+    \IF{$s = \text{S2}$ \textbf{and} $t > 1$}
+        \STATE Mask $\mathcal{D}_t$ ($+12$~px) and borders ($10$~px); track background corners via pyramidal LK flow
+        \STATE Fit RANSAC affine $M_t$; compute stabilized displacement $\Delta p_i^{\text{comp}}$ via Eq.~(\ref{eq:s2_comp})
+    \ENDIF
+\ENDFOR
+\RETURN Logged CSV trajectories, track-quality report, and annotated video
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{YOLOv8n Detection, ByteTrack Association & S2 Ego-Motion Stabilization}
+Cleaned frames $\hat{I}_t$ pass in memory to YOLOv8n (\texttt{imgsz=960}, \texttt{conf=0.25}) filtered to 6 COCO road classes (\texttt{person}, \texttt{bicycle}, \texttt{car}, \texttt{motorcycle}, \texttt{bus}, \texttt{truck}), alongside Laplacian focus metric $b_t = \operatorname{Var}(\nabla^2 \operatorname{Gray}(I_t))$. Detections feed ByteTrack \cite{zhang2022bytetrack} (or BoT-SORT \cite{aharon2022botsort}) at stride-adjusted frame rate to produce persistent track IDs and diagnostic track-quality statistics (\texttt{total\_tracks}, \texttt{short\_tracks} $<5$ frames, \texttt{fragmentation\_events}, \texttt{lost\_tracks}, \texttt{duplicate\_ids}, and mean/median track length).
+
+In moving-camera Scenario S2, all dynamic foreground bounding boxes (padded by $+12$~px) and $10$-px frame borders are masked out; up to 250 Shi--Tomasi corners (\texttt{qualityLevel=0.01}, \texttt{minDistance=12}) are tracked between consecutive gray frames via pyramidal Lucas--Kanade optical flow \cite{lucas1981iterative} (\texttt{winSize=(21,21)}, \texttt{maxLevel=3}). RANSAC 2D affine fitting \cite{fischler1981ransac} (\texttt{ransacReprojThreshold=3.0}~px, $\ge 8$ inliers, inlier ratio $\ge 0.25$) yields warp matrix $M_t$, compensating raw box centroids $p_i$ to world-stabilized displacements:
+\begin{equation}
+\Delta p_i^{\text{comp}} = p_i - M_t \, p_{i-1}.
+\label{eq:s2_comp}
+\end{equation}
+The complete end-to-end execution logic is formalized in Algorithm~\ref{alg:pipeline}.
+
+\section{Results and Discussion}
+
+\subsection{Dataset Acquisition & Environmental Domains}
+Our real-world corpus (\texttt{data/triage.csv}) was acquired with an interior windshield-mounted \texttt{Hayden x1} dashcam sensor recording at 1440p ($2560{\times}1440$) and 20.0~FPS. Across 77 archived clips totaling 4,424.0~MB and 4,229.3~s (84,581 frames), 76 clips are readable and 1 is corrupt. Automated corpus triage spans four operational lighting and motion regimes:
+\begin{enumerate}
+    \item \textbf{Nocturnal Roadways (58 clips, 75.3\%):} Deep roadside shadows, low ambient luminance (median luma as low as 30.4), oncoming headlight bloom, and wet-road reflections.
+    \item \textbf{Dusk Transitions (11 clips, 14.3\%):} Rapid sky-to-road dynamic range gradients and backlit silhouettes.
+    \item \textbf{Daylight Reference (7 clips, 9.1\%):} High-visibility daytime reference footage (luma up to 137.3).
+    \item \textbf{Parked S1 vs.\ Moving S2 (29 static / 47 moving):} Stationary roadside surveillance (\texttt{S1}) and creeping/driving ego-motion streams (\texttt{S2}), including 59 \texttt{person\_present} clips and 10 \texttt{REVIEW\_person\_near\_vehicle} clips.
+\end{enumerate}
+
+For strictly leakage-free neural evaluation, NeuroLux-v2 was trained zero-reference on 144 frames sampled across 6 night clips (\texttt{human2}, \texttt{humanvideo}, \texttt{objectcar}, \texttt{objectdetect\_2}, \texttt{objecthouse}, \texttt{petrol}). MD5 frame hashing verified zero overlap against a 7-clip unseen evaluation set (\texttt{objectdetect\_1}, \texttt{objecttruck}, \texttt{202712}, \texttt{203153}, \texttt{203253}, \texttt{203353}, \texttt{205552}), explicitly excluding duplicate-hash clip \texttt{2026\_05\_21\_204453\_00} matching \texttt{objectcar}. All runtime benchmarks ran on a Windows~11 workstation (11th Gen Intel Core i5-11320H @ 3.20~GHz, 8 logical threads, 7.79~GB RAM, Python 3.12.10, PyTorch 2.11.0+cpu, OpenCV 4.13.0 with OpenCL \texttt{UMat}, Ultralytics 8.4.220).
+
+\subsection{Evaluation Metrics}
+Following our cleaning-and-tracking scope without synthetic ground-truth label fabrication, we report evaluation across three objective performance axes:
+\begin{enumerate}
+    \item \textbf{No-Reference Image Quality & Naturalness:} Output luma $\bar{Y}_{\text{out}}$, Laplacian focus \texttt{blur\_score}, Shannon Entropy $H$, Average Spatial Gradient (AG), Measure of Enhancement contrast ($\text{EME} \uparrow$) \cite{agaian2007eme}, inter-frame luma flicker $|\bar{Y}_t - \bar{Y}_{t-1}|$, and Lightness Order Error ($\text{LOE} \downarrow$) \cite{wang2013loe}:
+    \begin{equation}
+    \text{LOE} = \frac{1}{m}\sum_{x=1}^{m} \sum_{y=1}^{m} \mathbb{I}\!\left[ \big(L(x) \ge L(y)\big) \oplus \big(\hat{L}(x) \ge \hat{L}(y)\big) \right],
+    \label{eq:loe}
+    \end{equation}
+    where lower LOE preserves natural relative luminance ordering without over-flattening highlights.
+    \item \textbf{Detection & Multi-Object Tracking Yield:} Raw YOLOv8n person/vehicle detections, unique tracked object IDs, unique pedestrian IDs, total tracklets, short tracks ($<5$ frames), fragmentation events, and mean track duration.
+    \item \textbf{Computational Efficiency & Resolution Scaling:} Per-frame enhancement ms, end-to-end pipeline FPS, and robustness across $2560{\times}1440 \rightarrow 640{\times}360 \rightarrow 320{\times}180$ downscaling.
+\end{enumerate}
+
+\subsection{Taxonomy of Failure Modes in Baseline Configurations}
+Systematic comparison across our 1,200-frame benchmark and ablations revealed four distinct physical and algorithmic failure modes in alternative configurations:
+\begin{itemize}
+    \item \textbf{Unenhanced Raw Stream (\texttt{none}):} While fast (6.03~FPS at 1440p), severe nocturnal shadow compression hides roadside pedestrians (missing 13.6\% of unseen person detections vs.\ HATRE-Dehaze) and suffers a catastrophic $-57.9\%$ collapse in tracked pedestrian IDs ($19 \rightarrow 8$) when stream resolution drops to $320{\times}180$.
+    \item \textbf{Heavy Bilateral Classical Baseline (\texttt{classical\_fast}):} High bilateral spatial smoothing (\texttt{414.9~ms/frame} even at \texttt{stride=2}) creates halo amplification around bright lamps ($\text{LOE}=425.65$) and suppresses track continuity (66 total tracks / 16 person IDs vs.\ 95 / 23 for HATRE-Dehaze).
+    \item \textbf{NeuroLux-v2 Without Retinal DoG or Intrinsic Separation:} Removing the biological DoG front-end drops Laplacian sharpness ($156.25 \rightarrow 131.78$) and raises LOE by $+38.5\%$ ($459.19 \rightarrow 635.84$). Removing Shading $\times$ Albedo factorization ($S \equiv 1.0$) collapses local contrast ($\text{EME}: 1.273 \rightarrow 0.873$) and nearly doubles lightness distortion ($\text{LOE}: 459.19 \rightarrow 881.60$). Even full NeuroLux-v2 exhibits global contrast softening ($\text{EME}=1.273$) on frozen COCO YOLOv8n weights due to its global $E{=}0.50$ exposure pull.
+    \item \textbf{Uncompensated S2 Moving Dashcams:} Evaluating raw pixel trajectories when the ego-camera rotates introduces opposite background pan ($+1.532$~px/step mean camera shift on clip \texttt{202712}), cancelling true leftward vehicle displacement ($11.95 \rightarrow 13.91$~px/s after compensation) or inflating apparent scene speeds ($253.83 \rightarrow 177.77$~px/s on \texttt{real\_run\_fast}).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Full 1,200-frame comparative benchmark on \texttt{Copy of objectdetect\_1.MP4} ($2560{\times}1440$, 20~FPS). Objective quality metrics evaluated across 30 evenly spaced consecutive frame pairs (60 frames). Bold indicates best non-baseline enhancement metric.}
+\label{tab:full_benchmark}
+\begin{tabular}{@{}lccccccccccc@{}}
+\toprule
+\textbf{Method (Stride / Frames)} & \textbf{Enh. ms} & \textbf{FPS} & \textbf{Tracks} & \textbf{Person IDs} & \textbf{Mean Len.} & \textbf{Luma Out} & \textbf{Blur $\uparrow$} & \textbf{EME $\uparrow$} & \textbf{LOE $\downarrow$} & \textbf{Entr. $\uparrow$} & \textbf{AG $\uparrow$} \\
+\midrule
+\texttt{none} (Baseline, 1 / 1200) & 0.0 & 6.03 & 84 & 19 & 19.45 & 55.28 & 157.85 & 1.820 & 0.00 & 6.862 & 1.257 \\
+\texttt{classical\_fast} (2 / 600) & 414.9 & \textbf{1.66} & 66 & 16 & 10.91 & 108.82 & \textbf{384.63} & 2.572 & 425.65 & \textbf{7.615} & \textbf{3.302} \\
+HATRE v1 NumPy (1 / 1200) & 829.3 & 0.96 & \textbf{95} & 18 & \textbf{17.13} & --- & --- & --- & --- & --- & --- \\
+HATRE-Dehaze v2 (1 / 1200) & 788.7 & 0.90 & \textbf{95} & \textbf{23} & 15.35 & 67.97 & 253.86 & \textbf{2.943} & \textbf{374.96} & 7.265 & 2.146 \\
+NeuroLux-v2 SSL (1 / 1200) & \textbf{570.1} & 1.34 & 77 & 16 & 14.51 & \textbf{123.48} & 156.25 & 1.273 & 459.19 & 6.189 & 1.842 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Full-Clip Comparative Benchmark}
+Table~\ref{tab:full_benchmark} presents an exact apples-to-apples benchmark across all 1,200 frames of \texttt{Copy of objectdetect\_1.MP4} ($2560{\times}1440$). \textbf{HATRE-Dehaze v2} achieves the strongest contrast enhancement ($\text{EME}=2.943$ vs.\ $1.820$ baseline) and the lowest non-baseline lightness-order distortion ($\text{LOE}=374.96$), translating directly into the highest tracking yield: \textbf{95 total tracks} and \textbf{23 unique pedestrian IDs} ($+21.1\%$ more tracked pedestrians than \texttt{none} at 19 IDs, and $+43.8\%$ over \texttt{classical\_fast} at 16 IDs). Furthermore, migrating HATRE from NumPy to OpenCV \texttt{cv2.UMat} cuts enhancement latency from 829.3~ms to 788.7~ms/frame while boosting pedestrian yield from 18 to 23 IDs.
+
+Conversely, \textbf{NeuroLux-v2 SSL} delivers the highest global illumination lift (luma $55.28 \rightarrow 123.48$) and substantially lower inter-frame luma flicker ($0.519$ vs.\ $0.834$ baseline and $0.862$ HATRE) at faster CPU enhancement latency (570.1~ms/frame, 1.34~FPS). However, because its zero-reference patch exposure target ($E{=}0.50$) lifts dark road backgrounds closer to mid-gray, frozen COCO YOLOv8n weights detect fewer low-contrast pedestrians (16 IDs), pointing directly to detector fine-tuning as an important next step.
+
+\begin{table}[t]
+\centering
+\caption{Zero-overlap generalization across 7 MD5-verified unseen night/dusk clips (168 frames).}
+\label{tab:unseen7}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Mode} & \textbf{Luma} & \textbf{EME $\uparrow$} & \textbf{LOE $\downarrow$} & \textbf{AG $\uparrow$} & \textbf{Person Dets} & \textbf{Veh. Dets} \\
+\midrule
+\texttt{none} & 66.45 & 1.794 & 0.00 & 1.496 & 147 & 219 \\
+HATRE-Dehaze & 70.07 & \textbf{3.536} & \textbf{327.78} & \textbf{2.658} & \textbf{167} & \textbf{250} \\
+NeuroLux-v2 & \textbf{125.92} & 1.372 & 785.46 & 2.086 & 81 & 84 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{NeuroLux-v2 component-wise ablation on held-out frames (\texttt{objectdetect\_1}).}
+\label{tab:ablation}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Variant} & \textbf{Params} & \textbf{Val $\mathcal{L}$} & \textbf{Blur $\uparrow$} & \textbf{Entr. $\uparrow$} & \textbf{EME $\uparrow$} & \textbf{LOE $\downarrow$} \\
+\midrule
+NeuroLux-v2 Full & 13,957 & \textbf{0.14517} & 156.25 & 6.189 & 1.273 & \textbf{459.19} \\
+w/o Retinal DoG & 11,941 & 0.15304 & 131.78 & \textbf{6.342} & \textbf{1.299} & 635.84 \\
+w/o Intrinsic Decomp. & 13,957 & ---* & \textbf{157.29} & 5.540 & 0.873 & 881.60 \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize *Direct curve variant omits $\mathcal{L}_{\text{rec}}, \mathcal{L}_{\text{init}}, \mathcal{L}_{\text{tv}}$, so total loss is non-comparable.}
+\end{tabular}
+\end{table}
+
+\subsection{Generalization Across 7 Strictly Unseen Clips}
+Table~\ref{tab:unseen7} reports aggregate performance across 168 frames (24 evenly spaced frames per clip) spanning all 7 MD5-verified unseen night and dusk videos. HATRE-Dehaze generalizes consistently without parameter retuning: EME contrast nearly doubles ($1.794 \rightarrow 3.536$), Shannon Entropy rises ($6.839 \rightarrow 7.353$), Spatial Gradient climbs ($1.496 \rightarrow 2.658$), raw YOLOv8n pedestrian detections increase by \textbf{+13.6\%} ($147 \rightarrow 167$), and vehicle detections grow by \textbf{+14.2\%} ($219 \rightarrow 250$). NeuroLux-v2 consistently lifts mean luma ($66.45 \rightarrow 125.92$) across all unseen domains, though frozen detector sensitivity drops on brightened dusk frames where background road texture flattens.
+
+\subsection{NeuroLux-v2 Component-Wise Architecture Ablation}
+To verify whether both bio-inspired design choices in NeuroLux-v2 genuinely contribute under identical unlabeled training, we trained two controlled ablations (\texttt{w/o Retinal DoG} and \texttt{w/o Intrinsic Decomp.} with $S \equiv 1.0$) for 18 epochs on the exact same 144-frame training split. As shown in Table~\ref{tab:ablation}, removing the ON/OFF retinal center-surround block worsens total intrinsic validation loss ($0.14517 \rightarrow 0.15304$, reconstruction $\mathcal{L}_{\text{rec}}$ degrading $+16.7\%$ from $0.01002 \rightarrow 0.01169$), reduces Laplacian sharpness ($156.25 \rightarrow 131.78$), and increases LOE distortion by $+38.5\%$ ($459.19 \rightarrow 635.84$). Removing intrinsic Shading $\times$ Albedo decomposition collapses contrast ($\text{EME}: 1.273 \rightarrow 0.873$), drops entropy ($6.189 \rightarrow 5.540$) and spatial gradient ($1.842 \rightarrow 1.452$), and nearly doubles LOE ($459.19 \rightarrow 881.60$, $+92.0\%$), proving both mechanisms are essential to physical lightness preservation.
+
+\subsection{Qualitative Analysis & Visual Ablation Walkthrough}
+Fig.~\ref{fig:qualitative} presents a visual ablation walkthrough across two representative night scenarios: Scene~1 (top row (a--e), \texttt{Copy of objectdetect\_1.MP4} frame 1113 with intense oncoming lamp bloom and distant roadside pedestrians) and Scene~2 (bottom row (f--j), unseen S1 stream \texttt{2026\_05\_21\_203353\_00.MP4} frame 180 featuring a crossing pedestrian under windshield reflection).
+\begin{itemize}
+    \item \textbf{Raw Input (Fig.~\ref{fig:qualitative}(a,f)):} Exhibits severe dynamic range compression in dark roadside regions, milky windshield veil reflection, and saturated light halos that obscure dark-clothed silhouettes.
+    \item \textbf{\texttt{classical\_fast} (Fig.~\ref{fig:qualitative}(b,g)):} Increases global shadow brightness but induces coarse halo amplification around streetlamps and granular noise across dark asphalt.
+    \item \textbf{NeuroLux-v2 SSL (Fig.~\ref{fig:qualitative}(c,h)):} Strongly raises deep shadow illumination and suppresses frame-to-frame flicker via learned Shading $S$ and Albedo $R$, though the $E{=}0.50$ patch target noticeably compresses global dynamic range into a hazy mid-tone palette.
+    \item \textbf{HATRE-Dehaze (Fig.~\ref{fig:qualitative}(d,i)):} Effectively strips translucent windshield veil and atmospheric haze while preserving lamp core structure via smoothstep highlight protection, restoring crisp asphalt and pedestrian clothing edges.
+    \item \textbf{HATRE-Dehaze + YOLOv8n/ByteTrack (Fig.~\ref{fig:qualitative}(e,j)):} Recovers crisp bounding boxes and persistent track associations across both near-field pedestrians and distant dark vehicles without glare-induced false breaks.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_v12_qualitative.png}
+\caption{Qualitative ablation comparison across two nocturnal dashcam scenarios. Top row (a--e): Scene~1 (\texttt{Copy of objectdetect\_1.MP4}, Frame 1113) with oncoming headlight bloom and distant pedestrians. Bottom row (f--j): Scene~2 (\texttt{2026\_05\_21\_203353\_00.MP4}, Frame 180) featuring a crossing pedestrian under windshield reflection.}
+\label{fig:qualitative}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Resolution degradation stress test and CPU runtime profiling on \texttt{Copy of objectdetect\_1.MP4} (1,200 frames).}
+\label{tab:lowres}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\textbf{Resolution} & \textbf{Mode} & \textbf{Enh. ms} & \textbf{FPS $\uparrow$} & \textbf{Tracks} & \textbf{Person IDs} \\
+\midrule
+\multirow{3}{*}{$2560{\times}1440$} & \texttt{none} & 0.0 & 6.03 & 84 & 19 \\
+ & HATRE-Dehaze & 788.7 & 0.90 & \textbf{95} & \textbf{23} \\
+ & NeuroLux-v2 & 570.1 & 1.34 & 77 & 16 \\
+\midrule
+\multirow{3}{*}{$640{\times}360$} & \texttt{none} & 0.0 & 15.08 & 70 & 12 \\
+ & HATRE-Dehaze & 92.7 & 6.01 & \textbf{73} & \textbf{20} \\
+ & NeuroLux-v2 & 30.9 & \textbf{8.34} & 57 & 11 \\
+\midrule
+\multirow{3}{*}{$320{\times}180$} & \texttt{none} & 0.0 & 15.30 & 43 & 8 \\
+ & HATRE-Dehaze & 50.8 & 8.68 & \textbf{69} & \textbf{12} \\
+ & NeuroLux-v2 & \textbf{7.4} & \textbf{13.85} & 32 & 5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Resolution Scaling, Runtime Profiling & S2 Stabilization}
+Table~\ref{tab:lowres} summarizes our low-resolution stress test scaling all 1,200 frames of \texttt{Copy of objectdetect\_1.MP4} from 1440p down to $640{\times}360$ and $320{\times}180$ on CPU. Unenhanced \texttt{none} suffers a severe $-57.9\%$ drop in tracked pedestrian IDs ($19 \rightarrow 12 \rightarrow 8$) and nearly halved total track count ($84 \rightarrow 43$). By contrast, \textbf{HATRE-Dehaze} retains \textbf{20 person IDs at $640{\times}360$} (\textbf{+66.7\%} over \texttt{none}) and \textbf{12 person IDs at $320{\times}180$} (\textbf{+50.0\%} over \texttt{none}), proving that veil subtraction and local contrast preservation directly compensate for low-resolution edge blur. Meanwhile, \textbf{NeuroLux-v2} exhibits massive computational efficiency at edge resolutions, scaling enhancement latency down to \textbf{30.9~ms} (8.34~FPS) at $640{\times}360$ and \textbf{7.4~ms/frame} (13.85~FPS) on CPU at $320{\times}180$.
+
+In Scenario S2 moving-dashcam stabilization testing (\texttt{src/ego\_motion/compensation.py}), masked Shi--Tomasi + pyramidal Lucas--Kanade + RANSAC achieved a \textbf{1.000 valid transform rate} across both benchmarked S2 clips: (i) on \texttt{2026\_05\_21\_202712\_00.MP4} (\texttt{0.6756} mean confidence), compensating opposite leftward camera pan (mean $+1.532$~px/step shift) restored true vehicle speed from $11.95 \rightarrow 13.91$~px/s (median $13.83 \rightarrow 14.64$~px/s); and (ii) on \texttt{real\_run\_fast} (\texttt{0.7714} mean confidence), removing forward/pan camera ego-motion reduced inflated apparent mean speed from $253.83 \rightarrow 177.77$~px/s (person mean speed $326.85 \rightarrow 206.82$~px/s). Across the full software repository, all \textbf{43 / 43 \texttt{pytest} automated tests} pass after integration.
+
+\section{Discussion, Limitations, and Future Work}
+
+\subsection{Architectural Implications for Night Dashcam Perception}
+Our controlled ablations demonstrate an important decoupling in low-light automotive pipelines: maximizing mid-tone pixel brightness alone (as in uncalibrated tone curves or NeuroLux-v2's $E{=}0.50$ pull) does not automatically maximize frozen object detector recall unless local gradient contrast and highlight boundaries are preserved. Physics-guided HATRE-Dehaze directly sharpens local contrast ($\text{EME}=2.943$--$3.536$) without hallucinating texture, yielding immediate zero-shot gains for pretrained YOLOv8n + ByteTrack ($+13.6\%$ unseen person detections, $+66.7\%$ low-resolution pedestrian tracks). Conversely, NeuroLux-v2 demonstrates that biologically motivated DoG filtering + intrinsic $S \times R$ separation learns smooth, flicker-free ($0.519$) illumination fields with ultra-low 13,957-parameter CPU cost ($7.4$~ms at $320{\times}180$).
+
+\subsection{Current Limitations \& Future Work}
+Three boundaries define our current scope and guide upcoming phases:
+\begin{enumerate}
+    \item \textbf{Detector Fine-Tuning & Paired Restoration Metrics:} YOLOv8n was evaluated using frozen COCO weights; end-to-end joint fine-tuning on NeuroLux-v2 intrinsic albedo maps $R$, along with external paired PSNR/SSIM (e.g., LOL) and reference-calibrated NIQE evaluations, remains future work.
+    \item \textbf{Human-Verified Behaviour Risk Benchmarking:} While modular downstream 37-channel feature extraction, calibrated classifiers (Random Forest, XGBoost, LightGBM, 1D XceptionTime), and hysteresis alerting are implemented and unit-tested, supervised ROC-AUC, PR-AUC, F1, false alerts/hour, and inter-annotator $\kappa$ await human-verified CVAT annotations (\texttt{window\_labels.csv}).
+    \item \textbf{Hardware & Multi-Task Extensions:} Real-time 1440p deployment ($\ge 20$~FPS) will leverage TensorRT FP16 GPU inference alongside future extensions for privacy-preserving face/eye-tracking saliency, digital tampering detection, and low-resolution facial expression analysis.
+\end{enumerate}
+
+\section{Conclusion}
+This paper presented an end-to-end single-pass video cleaning, multi-object detection, tracking, and ego-motion stabilization pipeline tailored for low-light and low-resolution dashcam footage. Combining physics-guided HATRE-Dehaze (highlight protection, windshield veil subtraction, guided DCP dehazing, and motion-gated LIME Retinex) with self-supervised neuro-inspired NeuroLux-v2 intrinsic decomposition ahead of YOLOv8n, ByteTrack, and masked Lucas--Kanade + RANSAC stabilization effectively suppresses glare, restores dark pedestrian contours, and stabilizes moving-camera trajectories. Extensive empirical benchmarks across 1,200-frame runs, 7 MD5-verified unseen night/dusk clips, component ablations, and $2560 \rightarrow 320$ resolution scaling establish +13.6\% unseen pedestrian detection gains and up to +66.7\% low-resolution track preservation, providing a rigorously verified foundation for upcoming CVAT-supervised behaviour risk evaluation.
+
+\bibliographystyle{ACM-Reference-Format}
+\begin{thebibliography}{14}
+
+\bibitem{agaian2007eme}
+Sos~S. Agaian, Blair Silver, and Karen~A. Panetta. 2007.
+\newblock Transform Coefficient Histogram-Based Image Enhancement Algorithms Using Contrast Entropy.
+\newblock \emph{IEEE Transactions on Image Processing} 16, 3 (2007), 741--758.
+
+\bibitem{aharon2022botsort}
+Nir Aharon, Roy Orfaig, and Ben-Zion Bobrovsky. 2022.
+\newblock {BoT-SORT}: Robust Associations Multi-Pedestrian Tracking.
+\newblock \emph{arXiv preprint arXiv:2206.14651} (2022).
+
+\bibitem{fischler1981ransac}
+Martin~A. Fischler and Robert~C. Bolles. 1981.
+\newblock Random Sample Consensus: A Paradigm for Model Fitting with Applications to Image Analysis and Automated Cartography.
+\newblock \emph{Communications of the ACM} 24, 6 (1981), 381--395.
+
+\bibitem{guo2020zerodce}
+Chunle Guo, Chongyi Li, Jichang Guo, Chen~Change Loy, Junhui Hou, Sam Kwong, and Runmin Cong. 2020.
+\newblock Zero-Reference Deep Curve Estimation for Low-Light Image Enhancement.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}. 1777--1786.
+
+\bibitem{guo2017lime}
+Xiaojie Guo, Yu~Li, and Haibin Ling. 2017.
+\newblock {LIME}: Low-Light Image Enhancement via Illumination Map Estimation.
+\newblock \emph{IEEE Transactions on Image Processing} 26, 2 (2017), 982--993.
+
+\bibitem{he2009single}
+Kaiming He, Jian Sun, and Xiaoou Tang. 2009.
+\newblock Single Image Haze Removal Using Dark Channel Prior.
+\newblock In \emph{Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}. 1956--1963.
+
+\bibitem{he2013guided}
+Kaiming He, Jian Sun, and Xiaoou Tang. 2013.
+\newblock Guided Image Filtering.
+\newblock \emph{IEEE Transactions on Pattern Analysis and Machine Intelligence} 35, 6 (2013), 1397--1409.
+
+\bibitem{jocher2023yolov8}
+Glenn Jocher, Ayush Chaurasia, and Jing Qiu. 2023.
+\newblock Ultralytics {YOLOv8}.
+\newblock \url{https://github.com/ultralytics/ultralytics}
+
+\bibitem{land1977retinex}
+Edwin~H. Land. 1977.
+\newblock The Retinex Theory of Color Vision.
+\newblock \emph{Scientific American} 237, 6 (1977), 108--128.
+
+\bibitem{lucas1981iterative}
+Bruce~D. Lucas and Takeo Kanade. 1981.
+\newblock An Iterative Image Registration Technique with an Application to Stereo Vision.
+\newblock In \emph{Proceedings of the 7th International Joint Conference on Artificial Intelligence (IJCAI)}. 674--679.
+
+\bibitem{milan2016mot16}
+Anton Milan, Laura Leal-Taix{\'e}, Ian Reid, Stefan Roth, and Konrad Schindler. 2016.
+\newblock {MOT16}: A Benchmark for Multi-Object Tracking.
+\newblock \emph{arXiv preprint arXiv:1603.00831} (2016).
+
+\bibitem{rodieck1965quantitative}
+R.~W. Rodieck. 1965.
+\newblock Quantitative Analysis of Cat Retinal Ganglion Cell Response to Visual Stimuli.
+\newblock \emph{Vision Research} 5, 11 (1965), 583--601.
+
+\bibitem{wang2013loe}
+Shuhang Wang, Jin Zheng, Hai-Miao Hu, and Bo~Li. 2013.
+\newblock Naturalness Preserved Enhancement Algorithm for Non-Uniform Illumination Images.
+\newblock \emph{IEEE Transactions on Image Processing} 22, 9 (2013), 3538--3548.
+
+\bibitem{wei2018deep}
+Chen Wei, Wenjing Wang, Wenhan Yang, and Jiaying Liu. 2018.
+\newblock Deep Retinex Decomposition for Low-Light Enhancement.
+\newblock In \emph{Proceedings of the British Machine Vision Conference (BMVC)}.
+
+\bibitem{yu2020bdd100k}
+Fisher Yu, Haofeng Chen, Xin Wang, Wenqi Xian, Yingying Chen, Fangchen Liu, Vashisht Madhavan, and Trevor Darrell. 2020.
+\newblock {BDD100K}: A Diverse Driving Dataset for Heterogeneous Multitask Learning.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}. 2636--2645.
+
+\bibitem{yuan2023clahe}
+Zhigang Yuan, Jiahui Zeng, Zhengwei Wei, Longjian Jin, Shuai Zhao, Xinbo Liu, Yan Zhang, and Guotao Zhou. 2023.
+\newblock {CLAHE}-Based Low-Light Image Enhancement for Robust Object Detection in Overhead Power Transmission System.
+\newblock \emph{IEEE Transactions on Power Delivery} 38, 3 (2023), 2240--2243.
+
+\bibitem{zhang2022bytetrack}
+Yifu Zhang, Peize Sun, Yi~Jiang, Dongdong Yu, Fucheng Weng, Zehuan Yuan, Ping Luo, Wenyu Liu, and Xinggang Wang. 2022.
+\newblock {ByteTrack}: Multi-Object Tracking by Associating Every Detection Box.
+\newblock In \emph{Proceedings of the European Conference on Computer Vision (ECCV)}. 1--21.
+
+\bibitem{zhou2023flare}
+Yuyan Zhou, Dong Liang, Songcan Chen, Shengjian Huang, Shuo Yang, and Chongyi Li. 2023.
+\newblock Improving Lens Flare Removal with General-Purpose Pipeline and Multiple Light Sources Recovery.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)}. 12923--12933.
+
+\end{thebibliography}
+
+\end{document}

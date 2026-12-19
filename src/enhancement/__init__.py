@@ -16,12 +16,13 @@ from .classical import (
 )
 from .hatre import HATRE, enhance_hatre
 from .learned import LearnedEnhancer, enhance_learned
+from .neurolux import NeuroLuxNet, load_neurolux_enhancer, neurolux_ssl_loss, save_neurolux_checkpoint
 
 ENHANCER_MODES = ("none", "classical_fast", "classical", "hatre", "learned")
 
 
 def get_enhancer(
-    mode: str = "classical_fast",
+    mode: str = "hatre",
     learned_checkpoint: str | Path | None = None,
     device: str | None = None,
     learned_fallback: bool = True,
@@ -55,6 +56,7 @@ __all__ = [
     "CLASSICAL_ENHANCERS",
     "HATRE",
     "LearnedEnhancer",
+    "NeuroLuxNet",
     "blur_score",
     "enhance_none",
     "enhance_classical",
@@ -62,4 +64,7 @@ __all__ = [
     "enhance_hatre",
     "enhance_learned",
     "get_enhancer",
+    "load_neurolux_enhancer",
+    "neurolux_ssl_loss",
+    "save_neurolux_checkpoint",
 ]

@@ -388,7 +388,7 @@ def extract_pose_features_from_video(
     tracks_df: pd.DataFrame,
     out_csv: str | Path | None = None,
     pose_estimator: YOLOPoseEstimator | None = None,
-    enhance: str = "classical_fast",
+    enhance: str = "hatre",
     fps: float | None = None,
     save_raw_keypoints: bool = False,
 ) -> pd.DataFrame:
@@ -476,7 +476,7 @@ def main() -> None:
     parser.add_argument("--tracks", required=True, help="Input tracks.csv path")
     parser.add_argument("--out", default=None, help="Output pose_features.csv path")
     parser.add_argument("--weights", default="yolov8n-pose.pt")
-    parser.add_argument("--enhance", default="classical_fast")
+    parser.add_argument("--enhance", default="hatre")
     parser.add_argument("--min-box-height", type=float, default=80.0)
     parser.add_argument("--min-kpt-conf", type=float, default=0.40)
     parser.add_argument("--device", default=None)

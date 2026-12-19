@@ -62,7 +62,7 @@ def evaluate_run_risk(
     run_dir: str | Path,
     fps: float = 20.0,
     scenario: str = "s1",
-    enhance_mode: str = "classical_fast",
+    enhance_mode: str = "hatre",
     pose_enabled: bool = False,
     pose_weights: str | Path = "models/pose/yolov8n-pose.pt",
     device: str | int | None = None,

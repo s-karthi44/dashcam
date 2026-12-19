@@ -1,7 +1,9 @@
-"""Optional learned low-light frame enhancer interface (e.g., NeuroLux-v2).
+"""Optional learned low-light frame enhancer interface (NeuroLux-v2).
 
-Per PRD FR-03, the learned enhancer must remain optional and must not break the
+Per PRD FR-03, the learned enhancer remains optional and must not break the
 pipeline if its checkpoint is unavailable (when fallback_to_none=True).
+When a NeuroLux-v2 checkpoint is present and no custom loader is passed,
+LearnedEnhancer loads NeuroLuxNet via load_neurolux_enhancer.
 """
 
 from __future__ import annotations
@@ -11,7 +13,10 @@ from typing import Callable
 
 import numpy as np
 
+from src.utils.io import resolve_path
 from src.utils.logging import get_logger
+
+from .neurolux import load_neurolux_enhancer
 
 logger = get_logger(__name__)
 
@@ -26,7 +31,7 @@ class LearnedEnhancer:
         fallback_to_none: bool = True,
         model_loader: Callable[[Path, str | None], Callable[[np.ndarray], np.ndarray]] | None = None,
     ) -> None:
-        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+        self.checkpoint_path = resolve_path(checkpoint_path) if checkpoint_path else None
         self.device = device
         self.fallback_to_none = fallback_to_none
         self.available = False
@@ -42,17 +47,8 @@ class LearnedEnhancer:
             logger.warning("%s Falling back to unenhanced ('none') frames.", msg)
             return
 
-        if model_loader is None:
-            msg = (
-                f"Checkpoint found at {self.checkpoint_path}, but no learned model loader "
-                "is registered yet (NeuroLux-v2 integration pending)."
-            )
-            if not self.fallback_to_none:
-                raise NotImplementedError(msg)
-            logger.warning("%s Falling back to unenhanced ('none') frames.", msg)
-            return
-
-        self._fn = model_loader(self.checkpoint_path, self.device)
+        loader = model_loader or load_neurolux_enhancer
+        self._fn = loader(self.checkpoint_path, self.device)
         self.available = True
 
     def __call__(self, frame: np.ndarray) -> np.ndarray:
